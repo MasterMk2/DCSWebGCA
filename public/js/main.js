@@ -23,7 +23,7 @@ const EARTH_M_PER_DEG = 111320;
 /* Bumped whenever the console changes in a way a stale cached copy would
  * hide; logged at start-up so "it does not do the new thing" can be told
  * apart from "the browser is still on yesterday's file". */
-const CLIENT_BUILD = '2026-10-30 ui-overhaul';
+const CLIENT_BUILD = '2026-12-30 par-scope';
 
 /* The console may be mounted at the site root or behind a sub-path
  * (https://freedomflight.jp/gca/), so every URL is built relative to the
@@ -64,6 +64,7 @@ const MODES = ['gca', 'gci', 'twr', 'lso'];
  * mean a state, and blue only ever means "the one you picked". */
 const COLORS = {
   grid: '#1a2531',
+  gridMajor: '#2f4154', // every fifth range mark
   axis: '#8795a4',
   reference: '#6a9a87', // glidepath / centreline
   corridor: '#2c4a3f',  // tolerance corridors
@@ -799,7 +800,9 @@ function attachCanvasPick(canvasId, onPick) {
 
 /* ---------- shared track symbols ---------- */
 
-function drawSymbol(ctx, t, x, y, color) {
+/** `angle` is the canvas rotation of the nose; the default suits a north-up
+ * scope, the approach scopes pass one that went through their projection */
+function drawSymbol(ctx, t, x, y, color, angle = (courseDeg(t) * Math.PI) / 180) {
   ctx.save();
   ctx.translate(x, y);
   ctx.strokeStyle = color;
@@ -807,7 +810,7 @@ function drawSymbol(ctx, t, x, y, color) {
   ctx.lineWidth = 1.5;
 
   if (t.category === 'FixedWing') {
-    ctx.rotate((courseDeg(t) * Math.PI) / 180);
+    ctx.rotate(angle);
     ctx.beginPath();
     ctx.moveTo(0, -9);
     ctx.lineTo(7, 9);
@@ -1090,55 +1093,114 @@ function trackColor(t, focusId) {
   return t.onGround ? COLORS.ground : COLORS.traffic;
 }
 
+/* Both GCA scopes share these margins, so a range mark sits at the same place
+ * on the azimuth and on the elevation scope. The right one holds the scale. */
+const PAR_PAD = { L: 50, R: 48, T: 15, B: 34 };
+
+/** range marks at every mile, every fifth one brighter; the log sweep squeezes
+ * them together far out, so marks and figures give way once they would touch */
+function drawRangeMarks(ctx, project, maxNm, plotW, plotH) {
+  const xOf = (nm) => project(nm, 0).x;
+  const bottom = PAR_PAD.T + plotH;
+  const marks = [];
+  for (let nm = 0; nm <= maxNm + 0.01; nm++) {
+    const major = nm % 5 === 0;
+    if (!major && xOf(nm) - xOf(nm - 1) < 9) continue;
+    marks.push({ nm, major });
+    ctx.strokeStyle = major ? COLORS.gridMajor : COLORS.grid;
+    ctx.beginPath();
+    ctx.moveTo(xOf(nm), PAR_PAD.T);
+    ctx.lineTo(xOf(nm), bottom);
+    ctx.stroke();
+  }
+
+  ctx.fillStyle = COLORS.axis;
+  ctx.font = FONT_SCOPE;
+  ctx.textAlign = 'center';
+  const taken = [];
+  for (const { nm } of [...marks.filter((m) => m.major), ...marks.filter((m) => !m.major)]) {
+    const x = xOf(nm);
+    if (taken.some((o) => Math.abs(o - x) < 28)) continue;
+    taken.push(x);
+    ctx.fillText(String(nm), x, bottom + 15);
+  }
+  ctx.fillText('RNG nm (log)', PAR_PAD.L + plotW / 2, bottom + 29);
+  ctx.textAlign = 'left';
+}
+
+/** clip to the plot, so the scale lines and curves end at its edges */
+function clipPlot(ctx, plotW, plotH, draw) {
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(PAR_PAD.L, PAR_PAD.T, plotW, plotH);
+  ctx.clip();
+  draw();
+  ctx.restore();
+}
+
+function strokeLine(ctx, from, to) {
+  ctx.beginPath();
+  ctx.moveTo(from.x, from.y);
+  ctx.lineTo(to.x, to.y);
+  ctx.stroke();
+}
+
 function drawAzimuth(focusId) {
   const canvas = $('azimuthScope');
   const { ctx, W, H } = beginCanvas(canvas);
   clearBlips('azimuthScope');
 
-  const padL = 50, padR = 20, padT = 15, padB = 34;
-  const plotW = W - padL - padR, plotH = H - padT - padB;
+  const plotW = W - PAR_PAD.L - PAR_PAD.R, plotH = H - PAR_PAD.T - PAR_PAD.B;
   if (plotW <= 0 || plotH <= 0) return;
 
   const R = state.gcaRangeNm;
-  const C = Math.max(0.5, R / 4); // cross-track half-width scales with range
+  const C = Math.max(0.5, R / 4); // cross-track half-width at the far edge
+  const top = PAR_PAD.T, mid = top + plotH / 2;
+  const project = ScopeGeometry.parProjection({
+    left: PAR_PAD.L,
+    width: plotW,
+    maxNm: R,
+    baseY: mid,
+    pxPerUnit: plotH / 2 / C,
+  });
+  const touchdown = project(0, 0);
+  const atRange = (deg) => project(R, Math.tan((deg * Math.PI) / 180) * R);
 
-  const xOf = (nm) => padL + (nm / R) * plotW;
-  const yOf = (crossNm) => padT + ((C - crossNm) / (2 * C)) * plotH;
+  drawRangeMarks(ctx, project, R, plotW, plotH);
 
-  grid(ctx, xOf, yOf, padL, padT, plotW, plotH, 'RNG nm', 'AZ', R);
-
-  ctx.strokeStyle = COLORS.reference;
-  ctx.setLineDash([6, 6]);
-  ctx.beginPath();
-  ctx.moveTo(xOf(0), yOf(0));
-  ctx.lineTo(xOf(R), yOf(0));
-  ctx.stroke();
-
-  ctx.strokeStyle = COLORS.corridor;
-  for (const dev of [1, -1]) {
-    const yEnd = yOf(Math.tan((dev * Math.PI) / 180) * R);
-    ctx.beginPath();
-    ctx.moveTo(xOf(0), yOf(0));
-    ctx.lineTo(xOf(R), yEnd);
-    ctx.stroke();
+  // degree marks; straight lines, because the sweep fans out from touchdown
+  ctx.fillStyle = COLORS.axis;
+  for (const deg of [10, 5, -5, -10]) {
+    const end = atRange(deg);
+    if (end.y < top || end.y > top + plotH) continue;
+    ctx.strokeStyle = COLORS.grid;
+    strokeLine(ctx, touchdown, end);
+    ctx.fillText((deg > 0 ? 'R' : 'L') + Math.abs(deg) + '°', end.x + 5, end.y + 4);
   }
+
+  ctx.setLineDash([6, 6]);
+  ctx.strokeStyle = COLORS.reference;
+  strokeLine(ctx, touchdown, atRange(0));
+  ctx.strokeStyle = COLORS.corridor;
+  for (const deg of [1, -1]) strokeLine(ctx, touchdown, atRange(deg));
   ctx.setLineDash([]);
 
   // the scope is drawn looking along the approach course, so the upper half is
   // right of centreline
   ctx.fillStyle = COLORS.axis;
   ctx.font = FONT_SCOPE;
-  ctx.fillText('R', padL - 18, padT + plotH * 0.25);
-  ctx.fillText('L', padL - 18, padT + plotH * 0.75);
+  ctx.fillText('AZ', 8, top + 10);
+  ctx.fillText('R', PAR_PAD.L - 18, top + plotH * 0.25);
+  ctx.fillText('L', PAR_PAD.L - 18, top + plotH * 0.75);
 
   for (const t of state.tracks) {
     const ap = t.approach;
     if (!ap || ap.alongNm < -0.5 || ap.alongNm > R) continue;
-    if (Math.abs(ap.crossNm) > C) continue;
-    const x = xOf(ap.alongNm), y = yOf(ap.crossNm);
+    const { x, y } = project(ap.alongNm, ap.crossNm);
+    if (y < top || y > top + plotH) continue;
     const color = trackColor(t, focusId);
     if (t.id === focusId) drawHalo(ctx, x, y, color);
-    drawSymbol(ctx, t, x, y, color);
+    drawSymbol(ctx, t, x, y, color, ScopeGeometry.planAngle(project, ap.alongNm, ap.crossNm, ap.noseDeg));
     drawTrackLabel(ctx, t, x, y, color);
     registerBlip('azimuthScope', t.id, x, y);
   }
@@ -1149,51 +1211,70 @@ function drawElevation(focusId) {
   const { ctx, W, H } = beginCanvas(canvas);
   clearBlips('elevationScope');
 
-  const padL = 60, padR = 20, padT = 15, padB = 34;
-  const plotW = W - padL - padR, plotH = H - padT - padB;
+  const plotW = W - PAR_PAD.L - PAR_PAD.R, plotH = H - PAR_PAD.T - PAR_PAD.B;
   if (plotW <= 0 || plotH <= 0) return;
   const rwy = runwayCfg();
   const thrAlt = rwy ? rwy.threshold.altFt : 0;
   const glide = rwy ? rwy.glidepathDeg : 3;
 
   const R = state.gcaRangeNm;
-  // altitude axis follows the glidepath so the beam stays mid-screen
-  const ALT = Math.max(
-    1000,
-    Math.round((Math.tan((glide * Math.PI) / 180) * R * M_PER_NM * 3.28084) / 500) * 500
-  );
+  // the far edge spans twice the glidepath, so the beam ends mid-screen with
+  // as much room above it as below
+  const gpAtMax = Math.tan((glide * Math.PI) / 180) * R * M_PER_NM * 3.28084;
+  const ALT = gpAtMax * 2;
+  const top = PAR_PAD.T, bottom = top + plotH;
+  const project = ScopeGeometry.parProjection({
+    left: PAR_PAD.L,
+    width: plotW,
+    maxNm: R,
+    baseY: bottom,
+    pxPerUnit: plotH / ALT,
+  });
 
-  const xOf = (nm) => padL + (nm / R) * plotW;
-  const yOf = (altFt) => padT + ((ALT - (altFt - thrAlt)) / ALT) * plotH;
+  drawRangeMarks(ctx, project, R, plotW, plotH);
 
-  grid(ctx, xOf, yOf, padL, padT, plotW, plotH, 'RNG nm', 'AGL ft', R);
-
-  // altitude ticks along the left edge
+  // height above the threshold: level flight is a curve on this scope, because
+  // the same height is a steeper angle the closer it gets to touchdown
+  const step = [250, 500, 1000, 2000].find((s) => ALT / s <= 8) || 5000;
   ctx.fillStyle = COLORS.axis;
   ctx.font = FONT_SCOPE;
-  ctx.textAlign = 'right';
-  for (let i = 1; i <= 4; i++) {
-    const agl = (ALT * (4 - i)) / 4;
-    ctx.fillText(String(Math.round(agl)), padL - 6, padT + (i / 4) * plotH + 4);
+  ctx.strokeStyle = COLORS.grid;
+  strokeLine(ctx, project(0, 0), project(R, 0));
+  clipPlot(ctx, plotW, plotH, () => {
+    for (let agl = step; agl < ALT; agl += step) {
+      ctx.beginPath();
+      for (let i = 0; i <= 80; i++) {
+        const p = project(R * (i / 80) ** 2, agl); // denser where the sweep is stretched
+        if (i === 0) ctx.moveTo(p.x, p.y);
+        else ctx.lineTo(p.x, p.y);
+      }
+      ctx.stroke();
+    }
+  });
+  for (let agl = step; agl < ALT; agl += step) {
+    const end = project(R, agl);
+    ctx.fillText(String(agl), end.x + 5, end.y + 4);
   }
-  ctx.textAlign = 'left';
+  ctx.fillText('AGL', 8, top + 10);
+  ctx.fillText('ft', 8, top + 23);
 
-  const altAtMax = Math.tan((glide * Math.PI) / 180) * R * M_PER_NM * 3.28084;
   ctx.strokeStyle = COLORS.reference;
   ctx.setLineDash([6, 6]);
-  ctx.beginPath();
-  ctx.moveTo(xOf(0), yOf(thrAlt));
-  ctx.lineTo(xOf(R), yOf(thrAlt + Math.min(altAtMax, ALT)));
-  ctx.stroke();
+  strokeLine(ctx, project(0, 0), project(R, gpAtMax));
   ctx.setLineDash([]);
 
   for (const t of state.tracks) {
     const ap = t.approach;
     if (!ap || ap.altFt === null || ap.alongNm < -0.5 || ap.alongNm > R) continue;
-    const x = xOf(ap.alongNm), y = yOf(ap.altFt);
+    const agl = ap.altFt - thrAlt;
+    const { x, y } = project(ap.alongNm, agl);
     const color = trackColor(t, focusId);
     if (t.id === focusId) drawHalo(ctx, x, y, color);
-    drawSymbol(ctx, t, x, y, color);
+    drawSymbol(ctx, t, x, y, color, ScopeGeometry.profileAngle(project, ap.alongNm, agl, {
+      speedKt: t.gsKt,
+      vsFpm: t.vsFpm,
+      noseDeg: ap.noseDeg,
+    }));
     registerBlip('elevationScope', t.id, x, y);
   }
 }
@@ -1958,6 +2039,11 @@ function lsoSolution(ac, car) {
     along > 50 && aglFt !== null ? (Math.atan2(aglFt * 0.3048, along) * 180) / Math.PI : null;
   const lineupDeg = along > 50 ? (Math.atan2(cross, along) * 180) / Math.PI : null;
 
+  const nose = normDeg((ac.hdg ?? courseDeg(ac)) - courseDeg(car));
+  const noseDeg = nose > 180 ? nose - 360 : nose;
+  // the deck runs away from an aircraft astern, and the scope moves with it
+  const deckKt = (ScopeGeometry.isInbound(noseDeg) ? -1 : 1) * (car.gsKt || 0);
+
   return {
     rangeNm: Math.hypot(off.x, off.y) / M_PER_NM,
     alongNm: along / M_PER_NM,
@@ -1965,6 +2051,8 @@ function lsoSolution(ac, car) {
     aglFt,
     gsDevDeg: elevDeg !== null ? elevDeg - LSO_GLIDEPATH_DEG : null,
     lineupDeg,
+    noseDeg, // off the recovery course, + right
+    speedKt: (ac.gsKt || 0) + deckKt, // relative to the deck
     // Tacview does not carry AoA; shown when a future stream provides it
     aoaDeg: ac.aoaDeg !== undefined && ac.aoaDeg !== null ? ac.aoaDeg : null,
   };
@@ -2053,6 +2141,7 @@ function drawLsoScope(car, focus) {
 
   const lxOf = (nm) => padL + (nm / R) * plotW;
   const lyOf = (crossNm) => padT + ((C - crossNm) / (2 * C)) * plotH;
+  const lineupAt = (along, cross) => ({ x: lxOf(along), y: lyOf(cross) });
 
   grid(ctx, lxOf, lyOf, padL, padT, plotW, plotH, 'RNG nm', 'LINEUP', R);
 
@@ -2087,6 +2176,7 @@ function drawLsoScope(car, focus) {
 
   const gxOf = (nm) => mid + gPadL + (nm / R) * gPlotW;
   const gyOf = (aglFt) => padT + ((ALT - aglFt) / ALT) * plotH;
+  const slopeAt = (along, aglFt) => ({ x: gxOf(along), y: gyOf(aglFt) });
 
   grid(ctx, gxOf, gyOf, mid + gPadL, padT, gPlotW, plotH, 'RNG nm', 'AGL ft', R, mid + gPadL - 48);
 
@@ -2114,14 +2204,18 @@ function drawLsoScope(car, focus) {
     const color = isFocus ? COLORS.selected : COLORS.traffic;
     const lx = lxOf(sol.alongNm), ly = lyOf(sol.crossNm);
     if (isFocus) drawHalo(ctx, lx, ly, color);
-    drawSymbol(ctx, r.t, lx, ly, color);
+    drawSymbol(ctx, r.t, lx, ly, color, ScopeGeometry.planAngle(lineupAt, sol.alongNm, sol.crossNm, sol.noseDeg));
     drawTrackLabel(ctx, r.t, lx, ly, color);
     registerBlip('lsoScope', r.id, lx, ly);
 
     if (sol.aglFt !== null && sol.aglFt < ALT) {
       const gx = gxOf(sol.alongNm), gy = gyOf(sol.aglFt);
       if (isFocus) drawHalo(ctx, gx, gy, color);
-      drawSymbol(ctx, r.t, gx, gy, color);
+      drawSymbol(ctx, r.t, gx, gy, color, ScopeGeometry.profileAngle(slopeAt, sol.alongNm, sol.aglFt, {
+        speedKt: sol.speedKt,
+        vsFpm: r.t.vsFpm,
+        noseDeg: sol.noseDeg,
+      }));
       registerBlip('lsoScope', r.id, gx, gy);
     }
   }

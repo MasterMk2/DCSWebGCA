@@ -140,6 +140,22 @@ class TrackStore {
     };
   }
 
+  /**
+   * Where the nose points relative to the landing course: 0 = straight down
+   * the runway, + = to the right of it, in (-180, 180].
+   *
+   * ACMI carries two headings, and they differ by the grid convergence (5 deg
+   * and more on the Caucasus map): `hdg` belongs to the native u/v grid, which
+   * is also what DCS runway courses are measured in, while `yaw` is relative to
+   * true north and matches geometry done from lat/lon. Take the one that
+   * belongs to the frame offsets() used, so the convergence cannot leak in.
+   */
+  noseOffCourse(t, rwy) {
+    const native = t.u !== undefined && rwy.threshold.z !== undefined;
+    const nose = (native ? t.hdg : t.yaw ?? t.hdg) ?? t.trkDeg;
+    return nose === undefined ? null : signedDeg(nose - rwy.headingDeg);
+  }
+
   computeApproach(t, rwy) {
     const off = this.offsets(t, rwy);
     if (!off) return null;
@@ -172,9 +188,12 @@ class TrackStore {
     const az = this.tuning.azToleranceDeg;
     const gs = this.tuning.gsToleranceDeg;
 
+    const noseDeg = this.noseOffCourse(t, rwy);
+
     return {
       rangeNm: round(rangeNm, 2),
-      alongNm: round(along / M_PER_NM, 2),
+      // 0.01 nm would be a visible jump on the stretched end of the log scope
+      alongNm: round(along / M_PER_NM, 3),
       crossNm: round(cross / M_PER_NM, 3),
       azDevDeg: round(azDevDeg, 2),
       elevDeg: elevDeg !== null ? round(elevDeg, 2) : null,
@@ -182,6 +201,7 @@ class TrackStore {
       altFt: altFt !== null ? Math.round(altFt) : null,
       aboveThrFt: aboveThrFt !== null ? Math.round(aboveThrFt) : null,
       gpAltFt,
+      noseDeg: noseDeg !== null ? round(noseDeg, 1) : null,
       onFinal: along > 50 && Math.abs(azDevDeg) < 30 && rangeNm < 25,
       guidance: guidanceText(azDevDeg, gsDevDeg, az, gs),
     };
@@ -274,6 +294,12 @@ function round(v, d) {
 
 function normDeg(d) {
   return ((d % 360) + 360) % 360;
+}
+
+/** the same angle in (-180, 180] */
+function signedDeg(d) {
+  const n = normDeg(d);
+  return n > 180 ? n - 360 : n;
 }
 
 /** ACMI object types are '+' separated tag lists, e.g. 'Air+FixedWing' */
